@@ -199,7 +199,7 @@ class ModularEvasionAttackFixedEps(BaseEvasionAttack):
         init_deltas: torch.Tensor = None,
         optim_kwargs: dict | None = None,
         scheduler_kwargs: dict | None = None,
-        autoregressive_monitoring = False, # for costly debugging
+        autoregressive_monitoring = True, # for costly debugging
         teacherforced_monitoring = True,  # for less costly debugging
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if optim_kwargs is None:
@@ -250,7 +250,7 @@ class ModularEvasionAttackFixedEps(BaseEvasionAttack):
             scores, losses = self.forward_loss(model=model, x=x_adv, target=target)
             #logger.info(">>>>>>> END forwarding for each question-target")
             sched_str = f'| lr={scheduler.get_last_lr()[0]:.6f}'
-            logger.info(f'Step {i}/{self.num_steps}. Loss = {losses:.3f}{sched_str}')
+            logger.info(f'Step {i}/{self.num_steps}. Loss = {losses:.5f}{sched_str}')
 
 
             grad_before_processing = delta.grad.data
@@ -324,7 +324,7 @@ class ModularEvasionAttackFixedEps(BaseEvasionAttack):
 
 
 
-            print(f'  x_adv quantiles after manip: {ut.num_quantiles(x_adv)}')
+            
 
                     
 

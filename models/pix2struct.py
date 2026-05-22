@@ -117,16 +117,24 @@ class Pix2StructModel(BaseModel):
         loss.backward()
         return x.grad
 
-    def loss_fn(self, x: torch.Tensor, y: str):
+    def loss_fn(self, x: torch.Tensor[torch.float], 
+                # y: str, 
+                y: torch.Tensor[torch.long],
+                attention_mask: torch.Tensor[torch.long],
+                margin=True):
         """
         Compute loss function.
 
         Parameters
         ----------
-        x : torch.Tensor
-            Input patches.
-        y : str
-            Target answer.
+        x : torch.Tensor (float)
+            Flattened patch embeddings of shape: [B, W_q]
+        y : torch.Tensor (int)
+            Target answer token IDs of shape: [B, W_a]
+        attention_mask: torch.Tensor(int)
+            Attention mask (against padding tokens) of shape: [B, W_q]
+        margin: bool
+            False for default pix2struct loss, True for Donut-style margin loss per token
 
         Returns
         -------
@@ -135,17 +143,110 @@ class Pix2StructModel(BaseModel):
         loss: torch.Tensor
             The loss.
         """
-        x = x.to(device=self._get_device())
-        y = y.to(device=self._get_device())
-        predictions = self._model(
-            labels=y,
-            flattened_patches=x,
-        )
-        return predictions, predictions.loss
+        device = self._get_device()
+        x = x.to(device=device)
+        y = y.to(device=device)
+        attention_mask = attention_mask.to(device=device)
+        
+        if margin:
+
+            # must construct attention mask
+            # to deal with pix2struct padding
+            # attention_mask = torch.all(x != 0, dim=1).unsqueeze(0)
+            # (masks out pad token embeddings which are all 0)
+
+            predictions = self._model(
+                labels=y,
+                flattened_patches=x,
+                attention_mask=attention_mask, # needed for guided loss?
+            ) # has logits, loss, and encoder_last_hidden_state
+            
+            #### NEW LOSS
+            # intercept the predicted logits and apply the Donut loss function:
+            logits = predictions.logits # [B:1, W:7, V:5244]
+            output_ids = logits.argmax(dim=2)
+            output_scores = logits.max(dim=2).values
+    
+            target_answer_ids = y.squeeze(0)
+    
+            total_loss = logits.sum() * 0.0
+
+            decode = self.auto_processor.tokenizer.decode
+            
+            for i in range(len(target_answer_ids)):
+                logit_position = i
+                if attention_mask[:,i].sum() == 0:
+                    continue # skip padded tokens
+                
+                current_logits = logits[:, logit_position, :] # shape batch, tokens, voc_size
+                
+                top1_logit, top1_idx = torch.max(current_logits, dim=-1)
+                
+                target_id = target_answer_ids[i]
+                target_logit = current_logits[0, target_id]
+
+                #print(f'Predicted logit {i} is: {top1_idx.item()} (`{decode(top1_idx.item())}`) with value: {top1_logit.item():.3f}')
+                #print(f'Target logit is: {target_id} (`{decode(target_id.item())}`)')
+                
+                if top1_idx.item() != target_id:
+                    token_loss = top1_logit.squeeze() - target_logit
+                else:
+                    print(f"    (match!)")
+                    #token_loss = top1_logit.squeeze() - target_logit
+                    #print(f'Token loss is: {token_loss} before scaling')
+                    #token_loss /= 10
+                    
+                    # second-order margin loss: push target away from runner-up too
+                    top2_logit = torch.topk(current_logits, 2, dim=-1).values[0, 1]
+                    token_loss = (top2_logit - top1_logit).clamp(min=-5).squeeze() / 100
+
+                    if logit_position == 0:
+                         ### debugging: why is model.generate returning different initial tokens than the manual forward pass?
+                        import pdb; pdb.set_trace()
+                total_loss += token_loss
+    
+
+                #print(f'Token loss is: {token_loss:.6f}\n=====')
+
+            avg_loss = total_loss / len(target_answer_ids)
+            return predictions, avg_loss
+        else:
+            predictions = self._model(
+                labels=y,
+                flattened_patches=x,
+                # attention_mask=attention_mask,# handled internally by predictions?
+            ) 
+            import pdb; pdb.set_trace()
+            return predictions, predictions.loss
+        
 
     def train(self, dataloader: DataLoader) -> BaseModel:
         """Not implemented."""
-    
+
+    def torch_predict_teacher_forced(self, image: Image, questions: list, target_answers: list):
+        device = self._get_device()
+        auto_processor = self.model_processor.processor
+        # Process image+question as usual
+        inputs = auto_processor(images=[image]*len(questions), text=questions, return_tensors="pt")
+        inputs = {k: v.to(device) for k, v in inputs.items()}
+        # Tokenize target answers and use them as decoder input for teacher forcing
+        target_inputs = auto_processor.tokenizer(target_answers, return_tensors="pt", padding=True)
+        decoder_input_ids = target_inputs["input_ids"].to(device) # actually the labels because they end with </s>
+        self._model.eval()
+        
+        with torch.no_grad():
+            
+            outputs = self._model(
+                flattened_patches=inputs["flattened_patches"],
+                attention_mask=inputs["attention_mask"],
+                labels=decoder_input_ids,
+            )
+        predicted_ids = outputs.logits.argmax(dim=-1)
+        
+        decode = auto_processor.batch_decode
+        
+        return auto_processor.batch_decode(predicted_ids, skip_special_tokens=True)
+
     def torch_predict(self, image, questions):
         device = self._get_device()
         auto_processor = self.model_processor.processor
@@ -153,7 +254,12 @@ class Pix2StructModel(BaseModel):
         inputs = {k: v.to(device) for k, v in inputs.items()}
         
         # autoregressive generation
-        generated_ids = self._model.generate(**inputs, max_new_tokens=50)
+        self._model.eval()
+        generated_ids = self._model.generate(**inputs, 
+                                             max_new_tokens=50, 
+                                             # double check attention mask?
+                                             forced_bos_token_id=None, # non-forced token clamping to -inf
+                                            )
         generated_texts = auto_processor.batch_decode(generated_ids, skip_special_tokens=True)
         
         return generated_texts

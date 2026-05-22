@@ -25,7 +25,8 @@ from models.processing.pix2struct_processor import Pix2StructImageProcessor
 from models.pix2struct import Pix2StructModel, Pix2StructModelProcessor
 from transformers.image_utils import to_numpy_array
 from typing import Union, List
-from .masks import mask_include_all
+from .masks import mask_include_all, mask_robust_sobel
+from jnd.perceptual import PerceptualAdditiveManipulation, PerPixelSymmetricConstraint
 
 # custom modular evasion attack definition
 from .modular_attack_grad_accumulation import ModularEvasionAttackFixedEps
@@ -54,8 +55,11 @@ class E2EPix2StructAttack(ModularEvasionAttackFixedEps):
         for question, answer in zip(self.questions, targets):
             # Preprocess and extract patches
             x_header, _, _ = self.processor.my_preprocess_image(x, question)
-            patches = self.processor.extract_flattened_patches(x_header)
-            answer_logits, loss = model.loss_fn(patches.unsqueeze(0), answer.unsqueeze(0))
+            patches, attention_mask = self.processor.extract_flattened_patches(x_header)
+
+            answer_logits, loss = model.loss_fn(x = patches.unsqueeze(0),
+                                                y = answer.unsqueeze(0), 
+                                                attention_mask=attention_mask.unsqueeze(0))
             loss /= len(self.questions)
             loss.backward()
             total_loss += loss.item()

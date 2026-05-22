@@ -39,6 +39,8 @@ class QuantizationConstraintWithMask(QuantizationConstraint):
         """Apply the quantization."""
         transformed_x = x.detach().clone()
         if self.mask is None:
-            self.mask = torch.ones_like(x).bool().unsqueeze(0)
+            # Match x's shape exactly — do NOT unsqueeze, which would add an
+            # extra batch dim and cause torch.where to broadcast to a larger shape.
+            self.mask = torch.ones_like(x).bool()
         transformed_x = super().__call__(transformed_x)
         return torch.where(self.mask, transformed_x, x)

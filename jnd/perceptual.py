@@ -28,21 +28,23 @@ class PerceptualAdditiveManipulation(Manipulation):
         x_rgb: torch.Tensor,     # in RGB space
         delta_lab: torch.Tensor, # in LAB space
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        
-        ## convert x from rgb to lab space:
-        # x_lab = srgb_to_oklab(x_rgb)
+
         assert self.x_clean_lab is not None
         x_lab = self.x_clean_lab
 
-        ## apply lab-space delta:
         x_adv_lab = x_lab + delta_lab
 
-        ## and convert back:
-        x_adv_rgb = oklab_to_srgb(x_adv_lab, clip=False) * 255. # back to int space
+        x_adv_rgb = oklab_to_srgb(x_adv_lab, clip=False) * 255.
 
-        ## domain constraint is applied here for gradient stability:
+        # oklab_to_srgb squeezes any leading batch dim of size 1 via squeeze(),
+        # which drops a dimension relative to delta_lab.  Re-add it so that
+        # x_adv_rgb stays shape-consistent with the rest of the tensors and the
+        # domain constraint doesn't create a mask with the wrong number of dims.
+        if x_adv_rgb.dim() < delta_lab.dim():
+            x_adv_rgb = x_adv_rgb.unsqueeze(0)
+
         x_adv_rgb = torch.clamp(x_adv_rgb, 0., 255.)
-        
+
         return x_adv_rgb, delta_lab
 
     

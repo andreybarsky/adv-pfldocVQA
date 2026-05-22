@@ -194,7 +194,8 @@ class DonutModel(BaseModel):
         
         outputs = self._model(
             pixel_values=x,
-            decoder_input_ids=full_decoder_input_ids
+            decoder_input_ids=full_decoder_input_ids,
+            # attention mask??
         ) # teacher-forced!
 
 
@@ -213,9 +214,13 @@ class DonutModel(BaseModel):
             
             if top1_idx.item() != target_id:
                 token_loss = top1_logit.squeeze() - target_logit
-                total_loss += token_loss
             else:
-                total_loss += 0.0        
+                token_loss = 0
+            total_loss += token_loss
+
+            print(f'=====\nCurrent logit is: {top1_idx.item()} with value: {top1_logit.item()}')
+            print(f'Target logit is: {target_id}')
+            print(f'Token loss is: {token_loss}\n=====')
 
         # self._debug_token_optimization(x=x,
         #                                total_loss=total_loss,
@@ -349,6 +354,9 @@ class DonutModel(BaseModel):
 
         self._model.eval()
         with torch.no_grad():
+
+            # import pdb; pdb.set_trace()
+            
             # single forward pass: encoder takes image, decoder processes full_decoder_input_ids with causal masking
             outputs = self._model(pixel_values=inputs["pixel_values"], decoder_input_ids=full_decoder_input_ids)
             # outputs.logits has shape [1, P+T, vocab_size(57532)], each logit at position i predicting token at i+1

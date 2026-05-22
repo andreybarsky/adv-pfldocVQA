@@ -220,13 +220,17 @@ class Pix2StructImageProcessor:
         
         patches = torch_extract_patches(image, patch_height, patch_width)
 
+        
+
         patches_shape = patches.shape
         rows = patches_shape[1]
         columns = patches_shape[2]
         depth = patches_shape[3]
 
+        num_valid_patches = rows * columns # before padding
+
         # [rows * columns, patch_height * patch_width * image_channels]
-        patches = patches.reshape([rows * columns, depth])
+        patches = patches.reshape([num_valid_patches, depth])
 
         # [rows * columns, 1]
         row_ids = torch.arange(rows).reshape([rows, 1]).repeat(1, columns).reshape([rows * columns, 1])
@@ -245,9 +249,13 @@ class Pix2StructImageProcessor:
         result = torch.cat([row_ids, col_ids, patches], -1)
 
         # [max_patches, 2 + patch_height * patch_width * image_channels]
-        result = torch.nn.functional.pad(result, [0, 0, 0, max_patches - (rows * columns)]).float()
+        flattened_patches = torch.nn.functional.pad(result, [0, 0, 0, max_patches - (rows * columns)]).float()
 
-        return result
+        # also compute the attention mask for the padded tokens
+        attention_mask = torch.ones(len(flattened_patches), dtype=torch.long)
+        attention_mask[num_valid_patches:] = 0 
+        
+        return flattened_patches, attention_mask
     
     def my_normalize(
         self,
