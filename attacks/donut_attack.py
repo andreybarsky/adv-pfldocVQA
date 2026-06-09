@@ -67,12 +67,8 @@ class DonutAttack(ModularEvasionAttackFixedEps):
             loss.backward()
             total_loss += loss.item()
 
-            output_ids = answer_logits.argmax(dim=2)
-            output_scores = answer_logits.max(dim=2).values
-            
-
-
-        
+            output_ids = answer_logits.argmax(dim=-1)
+            output_scores = answer_logits.max(dim=-1).values
         return output_scores, total_loss
 
 def test_torch_transformation(image):
@@ -130,6 +126,7 @@ def attack_donut(
     input_tensor = torch.tensor(to_numpy_array(image).astype(np.float32), requires_grad=True)
     labels = auto_processor.get_input_ids(targets)
 
+    device = model._model.device
 
     gradient_processing = LinearProjectionGradientProcessing(LpPerturbationModels.LINF)
 
@@ -156,28 +153,30 @@ def attack_donut(
         # the hard mask itself stays boolean so we don't break the quantization by accident:
         # the soft mask is the same but without thresholding applied:
         soft_mask_kwargs = {k:v for k,v in args.mask_kwargs.items() if k!='threshold'}
+        hard_threshold = args.mask_kwargs['threshold']
 
         print(f' ++ creating HARD MASK')
-        perturbation_mask = mask_function(input_tensor, threshold=0, **soft_mask_kwargs)
+        perturbation_mask = mask_function(input_tensor, threshold=hard_threshold, **soft_mask_kwargs).to(device)
 
         print(f' ++ creating SOFT MASK')
-        soft_perturbation_mask = mask_function(input_tensor, threshold=None, **soft_mask_kwargs)
+        soft_perturbation_mask = mask_function(input_tensor, threshold=None, **soft_mask_kwargs).to(device)
     
         perturbation_constraints = [
             MaskConstraint(mask=perturbation_mask),
             # LInfConstraint(radius=float(args.eps)),
-            PerPixelSymmetricConstraint(soft_perturbation_mask, eps=float(args.eps)),
+            PerPixelSymmetricConstraint(soft_perturbation_mask, eps=torch.Tensor([float(args.eps)]).to(device)),
             ]
         qc_mask = None
         
     else:
         # hard mask, acts as the boolean surface for the fixed epsilon threshold
-        perturbation_mask = mask_function(input_tensor, **args.mask_kwargs)
+        perturbation_mask = mask_function(input_tensor, **args.mask_kwargs).to(device)
         # qc_mask = perturbation_mask.unsqueeze(0)
         qc_mask = None # for perceptual attack we must re-quantize after the lab-rgb conversion
         perturbation_constraints = [
             MaskConstraint(mask=perturbation_mask),
-            LInfConstraint(radius=float(args.eps)),
+            # LInfConstraint(radius=torch.Tensor([float(args.eps)]).to(device)),
+            PerPixelSymmetricConstraint(perturbation_mask, eps=torch.Tensor([float(args.eps)]).to(device)),
             ]
 
     print(f'Setting up QuantizationConstraintWithMask using perturbation_mask of type: {perturbation_mask.dtype}, shape: {perturbation_mask.shape} and L0 mean: {perturbation_mask.bool().float().mean()}')
@@ -186,7 +185,7 @@ def attack_donut(
             QuantizationConstraintWithMask(
                 # mask=perturbation_mask.unsqueeze(0),
                 mask=qc_mask,
-                levels=torch.arange(0, 256),
+                levels=torch.arange(0, 256, device=device),
             ),
         ]    
     
@@ -194,7 +193,7 @@ def attack_donut(
         manip_func = PerceptualAdditiveManipulation(
             domain_constraints=domain_constraints,
             perturbation_constraints=perturbation_constraints,
-            x_clean_rgb = input_tensor,
+            x_clean_rgb = input_tensor.to(device),
         )
     else:
         manip_func = AdditiveManipulation(

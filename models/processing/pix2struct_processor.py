@@ -161,7 +161,7 @@ class Pix2StructImageProcessor:
 
         header_image = render_text(header, **kwargs)
         numpy_header = np.array(header_image)
-        header_tensor = torch.from_numpy(numpy_header).float().permute(2, 0, 1) 
+        header_tensor = torch.from_numpy(numpy_header).to(image_tensor.device).float().permute(2, 0, 1) 
 
         if header_tensor.dim() == 4:
             header_tensor = header_tensor.squeeze(0)
@@ -242,8 +242,8 @@ class Pix2StructImageProcessor:
 
         # Prepare additional patch features.
         # [rows * columns, 1]
-        row_ids = row_ids.to(torch.float32)
-        col_ids = col_ids.to(torch.float32)
+        row_ids = row_ids.to(torch.float32).to(patches.device)
+        col_ids = col_ids.to(torch.float32).to(patches.device)
 
         # [rows * columns, 2 + patch_height * patch_width * image_channels]
         result = torch.cat([row_ids, col_ids, patches], -1)
@@ -252,7 +252,7 @@ class Pix2StructImageProcessor:
         flattened_patches = torch.nn.functional.pad(result, [0, 0, 0, max_patches - (rows * columns)]).float()
 
         # also compute the attention mask for the padded tokens
-        attention_mask = torch.ones(len(flattened_patches), dtype=torch.long)
+        attention_mask = torch.ones(len(flattened_patches), dtype=torch.long, device=patches.device)
         attention_mask[num_valid_patches:] = 0 
         
         return flattened_patches, attention_mask

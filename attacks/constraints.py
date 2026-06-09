@@ -35,6 +35,14 @@ class QuantizationConstraintWithMask(QuantizationConstraint):
         self.mask = mask
         super().__init__(preprocessing=preprocessing, levels=levels)
 
+    def _apply_constraint(self, x: torch.Tensor) -> torch.Tensor:
+        # modified to dodge CUDA out of memory error
+        idx = torch.bucketize(x, self.levels)
+        idx_clamped = idx.clamp(1, len(self.levels) - 1)
+        left = self.levels[idx_clamped - 1]
+        right = self.levels[idx_clamped]
+        return torch.where(x - left <= right - x, left, right)
+
     def __call__(self, x):
         """Apply the quantization."""
         transformed_x = x.detach().clone()
@@ -42,5 +50,6 @@ class QuantizationConstraintWithMask(QuantizationConstraint):
             # Match x's shape exactly — do NOT unsqueeze, which would add an
             # extra batch dim and cause torch.where to broadcast to a larger shape.
             self.mask = torch.ones_like(x).bool()
+
         transformed_x = super().__call__(transformed_x)
         return torch.where(self.mask, transformed_x, x)

@@ -8,6 +8,8 @@ from torch.utils.data import DataLoader
 from transformers import AutoProcessor, AutoModelForVision2Seq
 from typing import Union, List
 
+import numpy as np
+
 import logging
 import os
 import sys
@@ -171,10 +173,11 @@ class DonutModel(BaseModel):
         loss = self.loss_fn(x=x, y=y)
         loss.backward()
         return x.grad
-
-
-    def loss_fn(self, x: torch.Tensor, target_answer_ids: torch.Tensor, question: str):
-        # with teacher-forced (non-autoregressive) output generation
+    
+    def loss_fn(self, x: torch.Tensor,  # trains badly
+                target_answer_ids: torch.Tensor, 
+                question: str, 
+                visualise=True):
         
         device = self._get_device()
         processor = self.auto_processor
@@ -196,42 +199,82 @@ class DonutModel(BaseModel):
             pixel_values=x,
             decoder_input_ids=full_decoder_input_ids,
             # attention mask??
-        ) # teacher-forced!
+        )
 
-
-        # Loss computation. Recall that the output has the same shape of the tokens provided as input into the decoder, together with the voc_size and the batch size
-        total_loss = outputs.logits.sum() * 0.0
+        logits = outputs.logits
+        total_loss = logits.sum() * 0.0
         target_answer_ids = target_answer_ids.squeeze(0)
+
+        output_ids = logits.argmax(dim=2)
+        output_scores = logits.max(dim=2).values
+        
+        #### OLD LOOP LOSS
+         ## Loss computation. Recall that the output has the same shape of the tokens provided as input into the decoder, together with the voc_size and the batch size
+
+        top1_indices = []
+        label_ids = []
+        token_losses = []
 
         for i in range(len(target_answer_ids)):
             logit_position = prompt_ids.shape[1] + -1 + i
             current_logits = outputs.logits[:, logit_position, :] # shape batch, tokens, voc_size
             
             top1_logit, top1_idx = torch.max(current_logits, dim=-1)
-            
+
             target_id = target_answer_ids[i]
             target_logit = current_logits[0, target_id]
             
             if top1_idx.item() != target_id:
                 token_loss = top1_logit.squeeze() - target_logit
             else:
-                token_loss = 0
+                token_loss = torch.Tensor([0.]).to(device).squeeze()
+
+            if visualise: # for debugging
+                top1_indices.append(top1_idx)
+                label_ids.append(target_id)
+                token_losses.append(token_loss)
+                
             total_loss += token_loss
 
-            print(f'=====\nCurrent logit is: {top1_idx.item()} with value: {top1_logit.item()}')
-            print(f'Target logit is: {target_id}')
-            print(f'Token loss is: {token_loss}\n=====')
+        # #### BATCHED VERSION
 
-        # self._debug_token_optimization(x=x,
-        #                                total_loss=total_loss,
-        #                                target_answer_ids=target_answer_ids,
-        #                                prompt_ids=prompt_ids,
-        #                                outputs=outputs)
+        # # token_logits = logits[0, :len(target_answer_ids), :]  # (num_tokens, vocab_size)
+
+        # # explicitly shift left the answer ids to include EOS token:
+        # label_ids = torch.cat([target_answer_ids, torch.tensor([processor.tokenizer.eos_token_id], device=device)])
+        
+        # pred_answer_logits = logits[0, -len(label_ids):, :]
+        # # pred_answer_ids = pred_answer_logits.argmax(-1)
+        
+        # top1_logits, top1_indices = torch.max(pred_answer_logits, dim=-1)  # (num_tokens,)
+        # target_logits = pred_answer_logits[torch.arange(len(label_ids), device=logits.device), label_ids]  # (num_tokens,)
+        
+        # # mask: only count tokens where top1 isn't the target
+        # top_mask = top1_indices != label_ids
+        
+        # # token_losses = (top1_logits[top_mask] - target_logits[top_mask])
+        # token_losses = (top1_logits - target_logits) * top_mask
+        # # total_loss = token_losses.sum()
+        # # avg_loss = total_loss / len(target_answer_ids)
+        # avg_loss = token_losses.mean()
+        
+        if visualise:
+            decode = self.auto_processor.tokenizer.decode
+            batch_decode = self.auto_processor.tokenizer.batch_decode
+            #### format whole to easily compare per-token loss:
+            from jnd.viz import show_token_loss
+            output_strs = [decode(x, skip_special_tokens=False) for x in top1_indices]
+            target_strs = [decode(x, skip_special_tokens=False) for x in label_ids]
+            show_token_loss(top1_indices, label_ids, token_losses, output_strs, target_strs)        
+
+
 
         answer_position = prompt_ids.shape[1]-1
 
-        
-        return outputs.logits[:,answer_position:], total_loss
+        avg_loss = total_loss / len(target_answer_ids)
+
+        # return pred_answer_logits, avg_loss
+        return outputs.logits[:,answer_position:], avg_loss # total_loss
 
     def _debug_token_optimization(self, x, total_loss, target_answer_ids, prompt_ids, outputs):
         processor = self.auto_processor
@@ -292,7 +335,10 @@ class DonutModel(BaseModel):
     # autoregressive text generation conditioned on an image-question pair:
     def torch_predict(self, 
                       image, 
-                      questions):
+                      questions,
+                     skip=False, 
+                     as_list=False,
+                     skip_bos=True):
         device = self._get_device()
         auto_processor = self.auto_processor
         
@@ -311,28 +357,63 @@ class DonutModel(BaseModel):
         )
 
         # generate the answer and filter out special tokens
-        generated_texts = auto_processor.batch_decode(outputs, skip_special_tokens=False)
+        if as_list:
+            # as separated list of individual tokens
+            generated_texts = [[auto_processor.decode(x) for x in o] for o in outputs]
+            # return generated_strs
+        else:
+            # as single string
+            generated_texts = auto_processor.batch_decode(outputs, skip_special_tokens=False)
+            generated_texts = generated_texts
+        
         answers = []
+
         for text in generated_texts:
-            clean_text = text.replace(auto_processor.tokenizer.pad_token, "").replace(auto_processor.tokenizer.eos_token, "")
-
-            if "<s_answer>" in clean_text:
-                answer_part = clean_text.split("<s_answer>", 1)[1]
-                answer = answer_part.split("</s_answer>", 1)[0]
-                answers.append(answer.strip())
+            if skip:
+                # remove padding and eos tokens
+                if as_list:
+                    clean_text = [t.replace(auto_processor.tokenizer.pad_token, "").replace(auto_processor.tokenizer.eos_token, "") for t in text]
+                    clean_text = [t.replace('</s_answer>', '') for t in clean_text]
+                else:
+                    clean_text = text.replace(auto_processor.tokenizer.pad_token, "").replace(auto_processor.tokenizer.eos_token, "")
+                    clean_text = clean_text.replace('</s_answer>', '')
             else:
-                print("*********************** DONUT ERROR")
-                print("Answer without <s_answer>")
-                print(f"Clean text = {clean_text}")
-                print("*********************** DONUT ERROR")
-                print("",flush=True)
+                clean_text = text
 
-        return answers
+            if skip_bos:
+                # strip answer part from question part:
+                if "<s_answer>" in clean_text:
+                    if as_list:
+                        answer_start_idx = np.argmax([t == '<s_answer>' for t in clean_text]);
+                        # answer_end_idx = np.argmax([t == '</s_answer>' for t in clean_text]);
+                        # answer = clean_text[answer_start_idx+1:answer_end_idx]
+                        answer = clean_text[answer_start_idx+1:] # keep EOA and EOS
+                        answers.append(answer)
+                    else:
+                        answer_part = clean_text.split("<s_answer>", 1)[1]
+                        # answer = answer_part.split("</s_answer>", 1)[0]
+                        answer = answer_part # keep EOA and EOS
+                        answers.append(answer.strip())
+                else:
+                    print("*********************** DONUT ERROR")
+                    print("Answer without <s_answer>")
+                    print(f"Clean text = {clean_text}")
+                    print("*********************** DONUT ERROR")
+                    print("",flush=True)
+            else:
+                answers.append(clean_text)
+
+        if as_list:
+            return answers[0] # squeeze list of lists
+        else:
+            return answers
 
     # teacher-forced generation conditioned on an image-question pair and a target answer:
     def torch_predict_teacher_forced(self,    image: Image.Image, # or torch tensor of pixel values
                                           questions: list[str], 
                                      target_answers: list[str],
+                                     skip=False,
+                                     as_list=False,
                                     ):
         device = self._get_device()
         prompt = self.task_prompt.format(question=questions[0]) # builds prompt string: `<s_docvqa><s_question> ... </s_question><s_answer>`
@@ -354,21 +435,25 @@ class DonutModel(BaseModel):
 
         self._model.eval()
         with torch.no_grad():
-
-            # import pdb; pdb.set_trace()
             
             # single forward pass: encoder takes image, decoder processes full_decoder_input_ids with causal masking
             outputs = self._model(pixel_values=inputs["pixel_values"], decoder_input_ids=full_decoder_input_ids)
             # outputs.logits has shape [1, P+T, vocab_size(57532)], each logit at position i predicting token at i+1
 
         
-        answer_logits = outputs.logits[:, prompt_ids.shape[1]-1:-1] # slice from position P-1 onward, to get logits of generated answer tokens only, excluding unconstrained final token (not part of the loss), even though it's probably just </s> (EOS); has shape [1, T, vocab_size]
-        output_ids = answer_logits.argmax(dim=2)
+        answer_logits = outputs.logits[:, prompt_ids.shape[1]-1:] # slice from position P-1 onward, to get logits of generated answer tokens only, excluding unconstrained final token (not part of the loss), even though it's probably just </s> (EOS); has shape [1, T, vocab_size]
+        output_ids = answer_logits.argmax(dim=-1)
 
-        output_strs = [self.auto_processor.decode(o, skip_special_tokens=True) for o in output_ids]
-        # skip_special_tokens strips out <s_answer> etc 
+        if as_list:
+            # as separated list of individual tokens
+            output_strs = [self.auto_processor.decode(x, skip_special_tokens=skip) for x in output_ids[0]]
+            return output_strs
+        else:
+            output_str = self.auto_processor.batch_decode(output_ids, skip_special_tokens=skip)
+            return output_str
+        # output_strs = [self.auto_processor.decode(o, skip_special_tokens=skip) for o in output_ids]
             
-        return output_strs
+            
         
 
   # Add this to DonutModel and call them side by side:

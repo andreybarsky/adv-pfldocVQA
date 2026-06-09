@@ -36,9 +36,21 @@ def mask_bottom_right_corner(image: torch.Tensor, ratio=0.15) -> torch.Tensor:
     
     return mask
 
-def mask_sobel(image: torch.Tensor, threshold=0.1):
+def mask_sobel(image: torch.Tensor, 
+               threshold=0.1,
+                suppress_white=0.9, # if not None, remove white regions of at least this value
+              ):
     edges = sobel(image)
     edge_mask = (edges > threshold)
+
+    if suppress_white is not None:
+        white_cutoff = suppress_white
+        assert image.max() > 1 # assume we are working in the 0-255 space
+        assert image.min() >= 0
+        flat_image = image.mean(-1)
+        white = (flat_image >= (white_cutoff * 255))
+        edge_mask = edge_mask * ~white
+    
 
     ratio = edge_mask.sum() / torch.prod(torch.tensor(edge_mask.shape))
     print(f'Sobel mask computed over image with threshold={threshold} resulting in mask ratio={ratio:.3f}')
@@ -58,14 +70,16 @@ def mask_sobel(image: torch.Tensor, threshold=0.1):
 
 def mask_robust_sobel(image: torch.Tensor, 
                       threshold=0.1, # if not None, binarise at this threshold
+                      floor=None, # if not None, zero all values below this threshold
                       normalised=False, # if true, postprocess to range [0,1]
                       channelwise=False, # if true, compute edges per channel
+                      suppress_white=0.9, # if not None, remove white regions of at least this value
                       **kwargs):
     assert image.shape[-1] == 3 # assume that the input is rgb or lab
-    
+
+    # flatten to grayscale for edge detection
+    flat_image = image.mean(dim=-1)
     if not channelwise:
-        # flatten to grayscale for edge detection
-        flat_image = image.mean(dim=-1)
         robust_edges = robust_sobel(flat_image, **kwargs)
         # restack as edges in grayscale space:
         robust_edges = torch.stack([robust_edges]*3, -1)
@@ -81,15 +95,32 @@ def mask_robust_sobel(image: torch.Tensor,
         ratio = edge_mask.sum() / edge_mask.numel()
         print(f'{ch_str.title()} robust sobel mask (kwargs: {kwargs}) computed over image with thresholding={threshold} resulting in mask ratio={ratio:.1%}')
 
+    elif floor is not None:
+        edge_mask = robust_edges * (robust_edges > floor)
+    
+        ratio = ((edge_mask > 0).float().sum()) / edge_mask.numel()
+        print(f'{ch_str.title()} robust sobel mask (kwargs: {kwargs}) computed over image with floor={floor} resulting in mask ratio={ratio:.1%}')
+
+    
     else:
         print(f'Robust sobel SOFT mask (kwargs: {kwargs}) computed over image resulting in l1: {ut.l1(robust_edges):.4f}')
         edge_mask = robust_edges
 
-        if normalised:
-            print(f'Normalising soft mask from range [{edge_mask.min():.2f}, {edge_mask.max():.2f}] to [0.00, 1.00]')
-            edge_mask = edge_mask / edge_mask.max()
+    if normalised:
+        print(f'Normalising soft mask from range [{edge_mask.min():.2f}, {edge_mask.max():.2f}] to [0.00, 1.00]')
+        edge_mask = edge_mask / edge_mask.max()
 
+    if suppress_white is not None:
+        white_cutoff = suppress_white
+        assert image.max() > 1 # assume we are working in the 0-255 space
+        assert image.min() >= 0
+        white = (flat_image >= (white_cutoff * 255))
+        edge_mask = edge_mask * ~white.unsqueeze(-1)
 
+        ratio = ((edge_mask > 0).float().sum()) / edge_mask.numel()
+        
+        print(f'  white regions suppressed with cutoff={white_cutoff}, final mask ratio: {ratio:.1%} and l1: {ut.l1(edge_mask.float()):.4f}')
+    
     return edge_mask
 
 def mask_edge_channelwise(image: torch.Tensor, lab=True, threshold=0.2, scale_threshold=False, robust=True, normalised=True, edge_type='sobel', **edge_kwargs):

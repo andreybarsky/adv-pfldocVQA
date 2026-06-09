@@ -117,11 +117,12 @@ class Pix2StructModel(BaseModel):
         loss.backward()
         return x.grad
 
-    def loss_fn(self, x: torch.Tensor[torch.float], 
+    def loss_fn(self, x: torch.Tensor,
                 # y: str, 
-                y: torch.Tensor[torch.long],
-                attention_mask: torch.Tensor[torch.long],
-                margin=True):
+                y: torch.Tensor,
+                attention_mask: torch.Tensor,
+                margin=True,
+                visualise=True):
         """
         Compute loss function.
 
@@ -149,19 +150,14 @@ class Pix2StructModel(BaseModel):
         attention_mask = attention_mask.to(device=device)
         
         if margin:
-
-            # must construct attention mask
-            # to deal with pix2struct padding
-            # attention_mask = torch.all(x != 0, dim=1).unsqueeze(0)
-            # (masks out pad token embeddings which are all 0)
-
+            
             predictions = self._model(
                 labels=y,
                 flattened_patches=x,
-                attention_mask=attention_mask, # needed for guided loss?
-            ) # has logits, loss, and encoder_last_hidden_state
+                attention_mask=attention_mask, 
+            ) 
             
-            #### NEW LOSS
+            #### DONUT MARGIN LOSS
             # intercept the predicted logits and apply the Donut loss function:
             logits = predictions.logits # [B:1, W:7, V:5244]
             output_ids = logits.argmax(dim=2)
@@ -171,59 +167,73 @@ class Pix2StructModel(BaseModel):
     
             total_loss = logits.sum() * 0.0
 
-            decode = self.auto_processor.tokenizer.decode
+
+            # token_losses = []
+
+            # ### LOOP VERSION
+            # for i in range(len(target_answer_ids)):
+            #     logit_position = i
+                
+                
+            #     current_logits = logits[:, logit_position, :] # shape batch, tokens, voc_size
+                
+            #     top1_logit, top1_idx = torch.max(current_logits, dim=-1)
+                
+            #     target_id = target_answer_ids[i]
+            #     target_logit = current_logits[0, target_id]
+
+            #     if top1_idx.item() != target_id:
+            #         token_loss = top1_logit.squeeze() - target_logit
+            #         total_loss += token_loss
+            #     else:
+            #         # set loss to 0 for this token:
+            #         token_loss = torch.Tensor([0]).to(device)
+                
+            #     token_losses.append(token_loss)
+
+            ### BATCHED VERSION
+            # target_answer_ids as a tensor on the same device
+            # target_ids = torch.tensor(target_answer_ids, device=logits.device)
             
-            for i in range(len(target_answer_ids)):
-                logit_position = i
-                if attention_mask[:,i].sum() == 0:
-                    continue # skip padded tokens
-                
-                current_logits = logits[:, logit_position, :] # shape batch, tokens, voc_size
-                
-                top1_logit, top1_idx = torch.max(current_logits, dim=-1)
-                
-                target_id = target_answer_ids[i]
-                target_logit = current_logits[0, target_id]
+            # grab all token logits at once
+            token_logits = logits[0, :len(target_answer_ids), :]  # (num_tokens, vocab_size)
+            
+            top1_logits, top1_indices = torch.max(token_logits, dim=-1)  # (num_tokens,)
+            target_logits = token_logits[torch.arange(len(target_answer_ids), device=logits.device), target_answer_ids]  # (num_tokens,)
+            
+            # mask: only count tokens where top1 isn't the target
+            top_mask = top1_indices != target_answer_ids
+            # token_losses = (top1_logits[top_mask] - target_logits[top_mask])
+            token_losses = (top1_logits - target_logits) * top_mask.float()
+            # total_loss = token_losses.sum()
+            # avg_loss = total_loss / len(target_answer_ids)
+            avg_loss = token_losses.mean()
+            
+            if visualise:
+                #### format whole to easily compare per-token loss:
+                from jnd.viz import show_token_loss
+                decode = self.auto_processor.tokenizer.decode
+                output_strs = [decode(x, skip_special_tokens=False) for x in output_ids[0]]
+                target_strs = [decode(x, skip_special_tokens=False) for x in target_answer_ids]
+                show_token_loss(output_ids[0], target_answer_ids, token_losses, output_strs, target_strs)
 
-                #print(f'Predicted logit {i} is: {top1_idx.item()} (`{decode(top1_idx.item())}`) with value: {top1_logit.item():.3f}')
-                #print(f'Target logit is: {target_id} (`{decode(target_id.item())}`)')
-                
-                if top1_idx.item() != target_id:
-                    token_loss = top1_logit.squeeze() - target_logit
-                else:
-                    print(f"    (match!)")
-                    #token_loss = top1_logit.squeeze() - target_logit
-                    #print(f'Token loss is: {token_loss} before scaling')
-                    #token_loss /= 10
-                    
-                    # second-order margin loss: push target away from runner-up too
-                    top2_logit = torch.topk(current_logits, 2, dim=-1).values[0, 1]
-                    token_loss = (top2_logit - top1_logit).clamp(min=-5).squeeze() / 100
-
-                    if logit_position == 0:
-                         ### debugging: why is model.generate returning different initial tokens than the manual forward pass?
-                        import pdb; pdb.set_trace()
-                total_loss += token_loss
-    
-
-                #print(f'Token loss is: {token_loss:.6f}\n=====')
-
-            avg_loss = total_loss / len(target_answer_ids)
+            ### original loss in model forward pass (after the decoder):
+            # loss = nn.CrossEntropyLoss(ignore_index=100, reduction='mean')(logits.contiguous().view(-1, logits.size(-1)), y.contiguous().view(-1))
             return predictions, avg_loss
         else:
             predictions = self._model(
                 labels=y,
                 flattened_patches=x,
-                # attention_mask=attention_mask,# handled internally by predictions?
+                # attention_mask handled internally by predictions?
             ) 
-            import pdb; pdb.set_trace()
+            
             return predictions, predictions.loss
         
 
     def train(self, dataloader: DataLoader) -> BaseModel:
         """Not implemented."""
 
-    def torch_predict_teacher_forced(self, image: Image, questions: list, target_answers: list):
+    def torch_predict_teacher_forced(self, image: Image, questions: list, target_answers: list, skip=False, as_list=False):
         device = self._get_device()
         auto_processor = self.model_processor.processor
         # Process image+question as usual
@@ -231,38 +241,58 @@ class Pix2StructModel(BaseModel):
         inputs = {k: v.to(device) for k, v in inputs.items()}
         # Tokenize target answers and use them as decoder input for teacher forcing
         target_inputs = auto_processor.tokenizer(target_answers, return_tensors="pt", padding=True)
-        decoder_input_ids = target_inputs["input_ids"].to(device) # actually the labels because they end with </s>
-        self._model.eval()
-        
+        label_ids = target_inputs["input_ids"].to(device) # NOT the decoder input ids; these are the labels because they end with </s>
+        self._model.eval()        
         with torch.no_grad():
             
             outputs = self._model(
                 flattened_patches=inputs["flattened_patches"],
                 attention_mask=inputs["attention_mask"],
-                labels=decoder_input_ids,
+                labels=label_ids,
             )
         predicted_ids = outputs.logits.argmax(dim=-1)
         
-        decode = auto_processor.batch_decode
+        if as_list:
+            # as separated list of individual tokens
+            output_strs = [auto_processor.decode(x) for x in predicted_ids[0]]
+            return output_strs
+        else:
+            output_str = auto_processor.batch_decode(predicted_ids, skip_special_tokens=skip)
+            return output_str
         
-        return auto_processor.batch_decode(predicted_ids, skip_special_tokens=True)
+        # return auto_processor.batch_decode(predicted_ids, skip_special_tokens=skip)
 
-    def torch_predict(self, image, questions):
+    def torch_predict(self, image, questions, skip=False, as_list=False, skip_bos=True):
         device = self._get_device()
         auto_processor = self.model_processor.processor
         inputs = auto_processor(images=[image]*len(questions), text=questions, return_tensors="pt")
         inputs = {k: v.to(device) for k, v in inputs.items()}
+
+        # decoder_input_ids = torch.Tensor([[0]]).long().to(device) # BOS pad token should be supplied as in training
         
         # autoregressive generation
         self._model.eval()
-        generated_ids = self._model.generate(**inputs, 
-                                             max_new_tokens=50, 
-                                             # double check attention mask?
-                                             forced_bos_token_id=None, # non-forced token clamping to -inf
-                                            )
-        generated_texts = auto_processor.batch_decode(generated_ids, skip_special_tokens=True)
-        
-        return generated_texts
+
+        generated_ids = self._model.generate(
+            flattened_patches = inputs["flattened_patches"],
+            attention_mask = inputs["attention_mask"],
+            # decoder_input_ids = decoder_input_ids,
+            max_new_tokens=50, 
+            # forced_bos_token_id=None, # non-forced token clamping to -inf
+            )
+
+        if skip_bos:
+            generated_ids = generated_ids[:, 1:] # skip BOS token (which is only the seed, it's never generated)
+        if as_list:
+            # as separated list of individual tokens
+            generated_strs = [auto_processor.decode(x) for x in generated_ids[0]]
+            return generated_strs
+            
+        else:
+            # as single string
+            generated_str = auto_processor.batch_decode(generated_ids, 
+                                                      skip_special_tokens=skip)
+            return generated_str
 
 
 def reconstruct(

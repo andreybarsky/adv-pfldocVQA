@@ -18,7 +18,7 @@ class PerceptualAdditiveManipulation(Manipulation):
 
         self.x_clean_rgb = x_clean_rgb
         if x_clean_rgb is not None:
-            self.x_clean_lab = srgb_to_oklab(x_clean_rgb, ensure_float=True).detach()           
+            self.x_clean_lab = srgb_to_oklab(x_clean_rgb, ensure_float=True).detach().to(x_clean_rgb.device)           
         else:
             self.x_clean_lab = None
             

@@ -208,3 +208,28 @@ def normalise(arr):
     return arr
 
 
+def show_token_loss(output_ids, target_answer_ids, token_losses, output_strs, target_strs):
+    ### format token ID and per-token loss tensors to show with fixed-width cells
+    raw_outputs = [f'[{o.item()}]' for o in output_ids]
+    raw_targets = [f'[{t.item()}]' for t in target_answer_ids]
+    raw_losses  = [f'{l.item():.3f}' for l in token_losses]
+    
+    max_len = max([len(x) for x in raw_outputs+raw_targets+raw_losses+output_strs+target_strs])
+    connector = [" "*(max_len-1) + "|"]*len(raw_outputs)
+    equal = [" "*(max_len-1) + "="]*len(raw_outputs)
+    rows = [output_strs, raw_outputs, #connector, 
+            raw_targets, target_strs, equal,
+            raw_losses]
+    for name, row in zip(    [" "*8,
+                              "Outputs:", 
+                              #" "*8, 
+                              "Targets:", 
+                              " "*8,
+                              " "*8, 
+                              "   Loss:"], 
+                         rows):
+        row_fmt = ' |'.join([f'{cell:>{max_len}}' for cell in row])
+        print(f'{name} | {row_fmt}')
+    total_loss = 0 if len(token_losses) == 0 else sum(token_losses).item()
+    avg_loss = 0 if len(token_losses) == 0 else total_loss / len(token_losses)
+    print(f'Total token loss: {total_loss:.3f} (avg: {avg_loss:.5f})') 

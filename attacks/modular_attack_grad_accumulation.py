@@ -219,15 +219,21 @@ class ModularEvasionAttackFixedEps(BaseEvasionAttack):
             _, delta = self.initializer._run(model, samples, target)
         else:
             delta = self.initializer(samples.data)
+
+        device = model._model.device
+        samples = samples.to(device)
+        delta = delta.to(device)
+        
         delta.requires_grad = True
-       
+
         optimizer = self._create_optimizer(delta, **optim_kwargs)
         x_adv, delta = self.manipulation_function(samples, delta)
         
         # x_adv.data, delta.data = self.manipulation_function(samples.data, delta) # seems unnecessary? at least for additivemanipulation
 
-        best_losses = torch.zeros(samples.shape[0]).fill_(torch.inf)
+        best_losses = torch.zeros(samples.shape[0]).fill_(torch.inf).to(device)
         best_delta = torch.zeros_like(samples)
+        best_x_adv = torch.zeros_like(x_adv)
 
         if scheduler_kwargs is None:
             if self.scheduler_cls.func is not NoScheduler:
@@ -240,9 +246,10 @@ class ModularEvasionAttackFixedEps(BaseEvasionAttack):
                 scheduler.get_last_lr = lambda : [float(self.step_size)]
 
         ### for debugging:
-        target_str = [model.auto_processor.decode(l, skip_special_tokens=True) for l in labels]
+        target_str = [model.auto_processor.decode(l, 
+                          skip_special_tokens=True) for l in labels]
 
-        
+
         for i in range(self.num_steps):
             model.current_step = i
             optimizer.zero_grad()
@@ -267,73 +274,82 @@ class ModularEvasionAttackFixedEps(BaseEvasionAttack):
                         grad_before_processing.detach().cpu().data,
                     )
 
-            # keep perturbation with highest loss
+
+            # keep perturbation with best loss
             best_delta.data = torch.where(
-                atleast_kd(losses < best_losses, len(samples.shape)),
+                atleast_kd(losses <= best_losses, len(samples.shape)),
                 delta.data,
                 best_delta.data,
             )
+            # track the actual x_adv too — avoids a lossy LAB roundtrip at reconstruction
+            best_x_adv.data = torch.where(
+                atleast_kd(losses <= best_losses, len(samples.shape)),
+                x_adv.data,
+                best_x_adv.data,
+            )
             best_losses.data = torch.where(
-                losses < best_losses,
+                losses <= best_losses,
                 losses,
                 best_losses.data,
             )
 
 
-            # show autoregressive model output on adv input:
+
+            # show model output on adv input:
             if autoregressive_monitoring or teacherforced_monitoring:
                 import numpy as np
                 from PIL import Image
                 from jnd import util as ut
-                print(f'  x_adv quantiles before monitoring: {ut.num_quantiles(x_adv)}')
-                np_img = x_adv.squeeze(0).clamp(0, 255).detach().cpu().numpy().astype(np.uint8)
-
-                # if np.any(np.isnan(np_img)):
-                #     import pdb; pdb.set_trace()
+                np_img = x_adv.squeeze(0).clamp(0, 
+                    255).detach().cpu().numpy().astype(np.uint8)
                 
                 adv_image = Image.fromarray(np_img)
-                
+
                 if autoregressive_monitoring:
-                    ar_output = model.torch_predict(image = adv_image, questions = self.questions)
+                    ar_output = model.torch_predict(image = adv_image, 
+                                                    questions = self.questions, 
+                                                    as_list=True)
                     print(f'Autoregressive output: {ar_output}')
 
                 if teacherforced_monitoring:
                     tf_output = model.torch_predict_teacher_forced(image = adv_image, 
-                                                                   questions = self.questions, 
-                                                                   # target_answers = [model.auto_processor.decode(l, skip_special_tokens=True) for l in labels])
-                                                                   target_answers=target_str)
+                                                       questions = self.questions, 
+                                                       target_answers=target_str,
+                                                       as_list=True)
                     print(f'Teacher-forced output: {tf_output}')
+                    
             
-            if losses == 0: # TODO: Early stopping - 0 is tailored to the loss used (i.e., margin loss for Donut)
+            if losses == 0: # early stopping
                 break
-            # elif (teacherforced_monitoring) and (tf_output == target_str):
-            #     import pdb; pdb.set_trace(); # decoded answer matches and loss appears to be 0 but no break
-            
-            ### edited: apply manipulation and gradient update AFTER checking loss and logging it on the current delta
+
             delta.grad.data = self.gradient_processing(delta.grad.data)
             optimizer.step()
             scheduler.step()
+
+            # debugging: follow delta gradient
+            delta_mean_grad = delta.grad.abs().mean() 
+            delta_max_grad = delta.grad.abs().max()
+            print(f'delta_mean_grad = {delta_mean_grad:.5f}')
+            print(f'delta_max_grad = {delta_max_grad:.5f}')
+
+            
             x_adv, delta.data = self.manipulation_function(
                 samples.data,
                 delta,
             )
 
-            # if (x_adv.min() < 0) or (x_adv.max() > 255):
-            #     # domain constraint is not working:
-            #     import pdb; pdb.set_trace()
 
 
 
-            
 
-                    
+        # print(f'Calculating final x_adv after early stopping (at step {i})')
+        # x_adv, _ = self.manipulation_function(samples.data, best_delta.data)  
+        
+        x_adv = best_x_adv
 
-                # batch_output_strs = [model.model_processor.decode(o) for o in output_ids]
-                # print(f'Output of DonutAttack.forward_loss (teacher-forced): {batch_output_strs}')
-                                                               
-            
 
-            
-        x_adv, _ = self.manipulation_function(samples.data, best_delta.data)
-        print(f'  x_adv quantiles after FINAL manip: {ut.num_quantiles(x_adv)}')
+
+        # if x_adv_output != old_x_adv_output:
+        #     import pdb; pdb.set_trace() # x_adv and old_x_adv don't match - why??
+        
         return x_adv, best_delta

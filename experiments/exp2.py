@@ -78,14 +78,15 @@ class Exp2(Experiment):
             advx.save(f"{self.res_directory}/{key}.jpg")
 
             # update the predictions, ground truths and targets
-            y_pred = self.model.torch_predict(image, questions)
-            y_pred_adv = self.model.torch_predict(advx, questions)
-            print(f'Exp2.create_adv_examples.y_pred_clean: {y_pred}')
-            print(f'  Exp2.create_adv_examples.y_pred_adv: {y_pred_adv}')
+            y_pred = self.model.torch_predict(image, questions, skip=True)
+            y_pred_adv = self.model.torch_predict(advx, questions, skip=True, )
+            print(f'Exp2.create_adv_examples.y_pred_clean : {y_pred}')
+            print(f'Exp2.create_adv_examples.y_pred_adv   : {y_pred_adv}')
 
             if y_pred_adv[0] != targets[0]:
                 # hold up
-                import pdb; pdb.set_trace()
+                import pdb; pdb.set_trace() 
+                print(f"y_pred_adv doesn't match what was optimised!")
 
             assert key not in self.results.keys(), "Found sample in results"
             self.results[key]["questions"] = tuple(questions)
