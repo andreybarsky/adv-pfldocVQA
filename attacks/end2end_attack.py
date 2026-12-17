@@ -52,25 +52,26 @@ class E2EPix2StructAttack(ModularEvasionAttackFixedEps):
         targets = self.auto_processor.reconstruct_targets(target)
         
         total_loss = 0
+        total_wrong_loss = 0
         for question, answer in zip(self.questions, targets):
             # Preprocess and extract patches
             x_header, _, _ = self.processor.my_preprocess_image(x, question)
             patches, attention_mask = self.processor.extract_flattened_patches(x_header)
 
-            answer_logits, loss = model.loss_fn(x = patches.unsqueeze(0),
-                                                y = answer.unsqueeze(0), 
-                                                attention_mask=attention_mask.unsqueeze(0))
+            answer_logits, loss, wrong_loss = model.loss_fn(x = patches.unsqueeze(0),
+                                                            y = answer.unsqueeze(0),
+                                                            attention_mask=attention_mask.unsqueeze(0))
             loss /= len(self.questions)
             loss.backward()
             total_loss += loss.item()
+            total_wrong_loss += wrong_loss.item() / len(self.questions)
 
             output_ids = answer_logits["logits"].argmax(dim=2)
             output_scores = answer_logits["logits"].max(dim=2).values
-            
-            
-        #total_loss = torch.vstack(losses).mean(dim=0)
-        
-        return output_scores, total_loss
+
+        # Return wrong-only loss as the stopping criterion: it is >= 0 and reaches 0
+        # iff all tokens are correctly predicted, regardless of the retention term.
+        return output_scores, total_wrong_loss
 
 def test_processing(image, question):
     # get an instance of our processor

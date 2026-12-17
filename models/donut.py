@@ -176,7 +176,9 @@ class DonutModel(BaseModel):
     
     def loss_fn(self, x: torch.Tensor,  # trains badly
                 target_answer_ids: torch.Tensor, 
-                question: str, 
+                question: str,
+                margin_weight: float = 0.05, # weight of the margin separation loss term between top1 and top2 tokens (when the top1 is already correct)
+                margin_cap: float = 0.2, # negative loss hard limit for correct tokens
                 visualise=True):
         
         device = self._get_device()
@@ -207,56 +209,72 @@ class DonutModel(BaseModel):
 
         output_ids = logits.argmax(dim=2)
         output_scores = logits.max(dim=2).values
+
+        num_correct_tokens = 0
         
         #### OLD LOOP LOSS
          ## Loss computation. Recall that the output has the same shape of the tokens provided as input into the decoder, together with the voc_size and the batch size
 
-        top1_indices = []
-        label_ids = []
-        token_losses = []
+        # top1_indices = []
+        # label_ids = []
+        # token_losses = []
 
-        for i in range(len(target_answer_ids)):
-            logit_position = prompt_ids.shape[1] + -1 + i
-            current_logits = outputs.logits[:, logit_position, :] # shape batch, tokens, voc_size
+        # for i in range(len(target_answer_ids)):
+        #     logit_position = prompt_ids.shape[1] + -1 + i
+        #     current_logits = outputs.logits[:, logit_position, :] # shape batch, tokens, voc_size
             
-            top1_logit, top1_idx = torch.max(current_logits, dim=-1)
+        #     top1_logit, top1_idx = torch.max(current_logits, dim=-1)
 
-            target_id = target_answer_ids[i]
-            target_logit = current_logits[0, target_id]
+        #     target_id = target_answer_ids[i]
+        #     target_logit = current_logits[0, target_id]
             
-            if top1_idx.item() != target_id:
-                token_loss = top1_logit.squeeze() - target_logit
-            else:
-                token_loss = torch.Tensor([0.]).to(device).squeeze()
+        #     if top1_idx.item() != target_id:
+        #         token_loss = top1_logit.squeeze() - target_logit
+        #     else:
+        #         token_loss = torch.Tensor([0.]).to(device).squeeze()
 
-            if visualise: # for debugging
-                top1_indices.append(top1_idx)
-                label_ids.append(target_id)
-                token_losses.append(token_loss)
+        #     if visualise: # for debugging
+        #         top1_indices.append(top1_idx)
+        #         label_ids.append(target_id)
+        #         token_losses.append(token_loss)
                 
-            total_loss += token_loss
+        #     total_loss += token_loss
+
+        # answer_position = prompt_ids.shape[1]-1
+
+        # avg_loss = total_loss / len(target_answer_ids)            
 
         # #### BATCHED VERSION
 
-        # # token_logits = logits[0, :len(target_answer_ids), :]  # (num_tokens, vocab_size)
+        # token_logits = logits[0, :len(target_answer_ids), :]  # (num_tokens, vocab_size)
 
-        # # explicitly shift left the answer ids to include EOS token:
-        # label_ids = torch.cat([target_answer_ids, torch.tensor([processor.tokenizer.eos_token_id], device=device)])
+        # explicitly shift left the answer ids to include EOS token:
+        label_ids = torch.cat([target_answer_ids, torch.tensor([processor.tokenizer.eos_token_id], device=device)])
         
-        # pred_answer_logits = logits[0, -len(label_ids):, :]
-        # # pred_answer_ids = pred_answer_logits.argmax(-1)
+        pred_answer_logits = logits[0, -len(label_ids):, :]
+        # pred_answer_ids = pred_answer_logits.argmax(-1)
         
-        # top1_logits, top1_indices = torch.max(pred_answer_logits, dim=-1)  # (num_tokens,)
-        # target_logits = pred_answer_logits[torch.arange(len(label_ids), device=logits.device), label_ids]  # (num_tokens,)
+        top1_logits, top1_indices = torch.max(pred_answer_logits, dim=-1)  # (num_tokens,)
+        target_logits = pred_answer_logits[torch.arange(len(label_ids), device=logits.device), label_ids]  # (num_tokens,)
         
-        # # mask: only count tokens where top1 isn't the target
-        # top_mask = top1_indices != label_ids
-        
-        # # token_losses = (top1_logits[top_mask] - target_logits[top_mask])
-        # token_losses = (top1_logits - target_logits) * top_mask
-        # # total_loss = token_losses.sum()
-        # # avg_loss = total_loss / len(target_answer_ids)
-        # avg_loss = token_losses.mean()
+        # mask: only count tokens where top1 isn't the target
+        top_mask = top1_indices != label_ids
+
+        num_correct_tokens = (top1_indices == label_ids).int().sum()
+
+        wrong_token_losses = (top1_logits - target_logits) * top_mask
+        wrong_avg_loss = wrong_token_losses.mean()  # always >= 0; == 0 iff all tokens correct
+
+        token_losses = wrong_token_losses
+        if margin_weight > 0:
+            # For correct tokens reward separation: small negative loss proportional to
+            # the gap between the target (top-1) and the runner-up, capped at -margin_cap.
+            correct_mask = ~top_mask
+            runner_up_logits = pred_answer_logits.topk(2, dim=-1).values[:, 1]
+            retention = (-margin_weight * (target_logits - runner_up_logits)).clamp(min=-margin_cap)
+            token_losses = token_losses + retention * correct_mask.float()
+
+        avg_loss = token_losses.mean()
         
         if visualise:
             decode = self.auto_processor.tokenizer.decode
@@ -269,12 +287,12 @@ class DonutModel(BaseModel):
 
 
 
-        answer_position = prompt_ids.shape[1]-1
 
-        avg_loss = total_loss / len(target_answer_ids)
+        ### batched:
+        return pred_answer_logits, avg_loss, wrong_avg_loss
 
-        # return pred_answer_logits, avg_loss
-        return outputs.logits[:,answer_position:], avg_loss # total_loss
+        ### loop:
+        # return outputs.logits[:,answer_position:], avg_loss # total_loss
 
     def _debug_token_optimization(self, x, total_loss, target_answer_ids, prompt_ids, outputs):
         processor = self.auto_processor

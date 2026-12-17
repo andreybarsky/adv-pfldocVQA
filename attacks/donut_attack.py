@@ -58,18 +58,22 @@ class DonutAttack(ModularEvasionAttackFixedEps):
         targets = self.auto_processor.reconstruct_targets(target)
 
         total_loss = 0
-        
+        total_wrong_loss = 0
+
         for y, question in zip(targets, self.questions):
             x_preproc = self.processor(x.squeeze(0))
             x_input = x_preproc["pixel_values"][0]
-            answer_logits, loss = model.loss_fn(x_input.unsqueeze(0), y.unsqueeze(0), question) # teacher-forced!
+            answer_logits, loss, wrong_loss = model.loss_fn(x_input.unsqueeze(0), y.unsqueeze(0), question) # teacher-forced!
             loss /= len(self.questions)
             loss.backward()
             total_loss += loss.item()
+            total_wrong_loss += wrong_loss.item() / len(self.questions)
 
             output_ids = answer_logits.argmax(dim=-1)
             output_scores = answer_logits.max(dim=-1).values
-        return output_scores, total_loss
+        # Return wrong-only loss as the stopping criterion: it is >= 0 and reaches 0
+        # iff all tokens are correctly predicted, regardless of the retention term.
+        return output_scores, total_wrong_loss
 
 def test_torch_transformation(image):
     # instatiate torchified processor and auto processor

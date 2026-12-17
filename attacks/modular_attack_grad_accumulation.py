@@ -199,8 +199,8 @@ class ModularEvasionAttackFixedEps(BaseEvasionAttack):
         init_deltas: torch.Tensor = None,
         optim_kwargs: dict | None = None,
         scheduler_kwargs: dict | None = None,
-        autoregressive_monitoring = True, # for costly debugging
-        teacherforced_monitoring = True,  # for less costly debugging
+        autoregressive_monitoring = False, # for costly debugging
+        teacherforced_monitoring = False,  # for less costly debugging
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if optim_kwargs is None:
             optim_kwargs = {}
@@ -227,7 +227,7 @@ class ModularEvasionAttackFixedEps(BaseEvasionAttack):
         delta.requires_grad = True
 
         optimizer = self._create_optimizer(delta, **optim_kwargs)
-        x_adv, delta = self.manipulation_function(samples, delta)
+        x_adv, delta = self.manipulation_function(samples, delta) # initialise adversarial pertubation at first step
         
         # x_adv.data, delta.data = self.manipulation_function(samples.data, delta) # seems unnecessary? at least for additivemanipulation
 
@@ -326,11 +326,11 @@ class ModularEvasionAttackFixedEps(BaseEvasionAttack):
             optimizer.step()
             scheduler.step()
 
-            # debugging: follow delta gradient
-            delta_mean_grad = delta.grad.abs().mean() 
-            delta_max_grad = delta.grad.abs().max()
-            print(f'delta_mean_grad = {delta_mean_grad:.5f}')
-            print(f'delta_max_grad = {delta_max_grad:.5f}')
+            # # debugging: follow delta gradient
+            # delta_mean_grad = delta.grad.abs().mean() 
+            # delta_max_grad = delta.grad.abs().max()
+            # print(f'delta_mean_grad = {delta_mean_grad:.5f}')
+            # print(f'delta_max_grad = {delta_max_grad:.5f}')
 
             
             x_adv, delta.data = self.manipulation_function(
@@ -338,6 +338,11 @@ class ModularEvasionAttackFixedEps(BaseEvasionAttack):
                 delta,
             )
 
+            # ### source of the donut bug?
+            # x_adv.data, delta.data = self.manipulation_function(
+            #     samples.data,
+            #     delta.data,
+            # )
 
 
 

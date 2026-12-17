@@ -32,20 +32,48 @@ class PerceptualAdditiveManipulation(Manipulation):
         assert self.x_clean_lab is not None
         x_lab = self.x_clean_lab
 
+        # --- OLD: straightforward application (Jacobian at current delta) ---
+        # As delta grows, pixels pushed toward the gamut boundary have zero
+        # gradient through torch.clamp, causing gradient starvation.
         x_adv_lab = x_lab + delta_lab
-
         x_adv_rgb = oklab_to_srgb(x_adv_lab, clip=False) * 255.
-
-        # oklab_to_srgb squeezes any leading batch dim of size 1 via squeeze(),
-        # which drops a dimension relative to delta_lab.  Re-add it so that
-        # x_adv_rgb stays shape-consistent with the rest of the tensors and the
-        # domain constraint doesn't create a mask with the wrong number of dims.
         if x_adv_rgb.dim() < delta_lab.dim():
             x_adv_rgb = x_adv_rgb.unsqueeze(0)
-
-        x_adv_rgb = torch.clamp(x_adv_rgb, 0., 255.)
-
+        # x_adv_rgb = torch.clamp(x_adv_rgb, 0., 255.)
+        ### STE to ignore clamped zero gradients:
+        x_adv_rgb = x_adv_rgb + (x_adv_rgb.clamp(0., 255.) - x_adv_rgb).detach()
         return x_adv_rgb, delta_lab
+        # --- END OLD ---
+
+        # # Gradient proxy: `delta_lab - delta_lab.detach()` is exactly 0 in the
+        # # forward pass, so x_adv_lab_proxy == x_lab (the CLEAN image).  In the
+        # # backward pass the detach has zero gradient, so the term acts as the
+        # # identity and the Jacobian is evaluated at x_lab (clean-image Jacobian).
+        # # This keeps the gradient signal stable as the attack progresses: pixels
+        # # pushed toward the gamut boundary don't lose gradient because their
+        # # contribution is always computed at the unperturbed clean values.
+        # zero_with_grad = delta_lab - delta_lab.detach()
+        # x_adv_lab_proxy = x_lab + zero_with_grad     # == x_lab in forward
+        # x_adv_rgb = oklab_to_srgb(x_adv_lab_proxy, clip=False) * 255.
+
+        # # oklab_to_srgb squeezes any leading batch dim of size 1 via squeeze(),
+        # # which drops a dimension relative to delta_lab.  Re-add it so that
+        # # x_adv_rgb stays shape-consistent with the rest of the tensors and the
+        # # domain constraint doesn't create a mask with the wrong number of dims.
+        # if x_adv_rgb.dim() < delta_lab.dim():
+        #     x_adv_rgb = x_adv_rgb.unsqueeze(0)
+
+        # x_adv_rgb = torch.clamp(x_adv_rgb, 0., 255.)
+        # # x_adv_rgb.data is now the clean-image values; replace with the actual
+        # # adversarial image (current delta applied) for the correct forward pass.
+        # with torch.no_grad():
+        #     x_adv_rgb_actual = oklab_to_srgb(x_lab + delta_lab, clip=False) * 255.
+        #     if x_adv_rgb_actual.dim() < delta_lab.dim():
+        #         x_adv_rgb_actual = x_adv_rgb_actual.unsqueeze(0)
+        #     x_adv_rgb_actual = torch.clamp(x_adv_rgb_actual, 0., 255.)
+        # x_adv_rgb.data = x_adv_rgb_actual
+
+        # return x_adv_rgb, delta_lab
 
     
     def __call__(
@@ -253,7 +281,12 @@ def srgb_to_linear(srgb: torch.Tensor, # expected in range 0-1
     return torch.where(srgb <= 0.04045, srgb / 12.92, ((srgb + 0.055) / 1.055) ** 2.4)
 
 def linear_to_srgb(lrgb):
-    return torch.where(lrgb <= 0.0031308, lrgb * 12.92, 1.055 * lrgb ** (1/2.4) - 0.055)
+    # Clamp before the power to prevent NaN gradients when lrgb < 0 (out-of-gamut OKLab values).
+    # torch.where evaluates both branches before masking, so (-x)**0.417 = NaN contaminates
+    # delta.grad via NaN*0=NaN even for elements that correctly select the linear branch.
+    # The clamp only affects lrgb < 0 (which uses the linear branch anyway), so forward values
+    # are unchanged; the power-branch gradient at those elements becomes 0 instead of NaN.
+    return torch.where(lrgb <= 0.0031308, lrgb * 12.92, 1.055 * lrgb.clamp(min=0.0) ** (1/2.4) - 0.055)
 
 def srgb_to_oklab(srgb: torch.Tensor, # as [B]CHW representation, in range 0-1
                  ensure_float = False,):

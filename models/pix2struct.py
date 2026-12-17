@@ -118,10 +118,12 @@ class Pix2StructModel(BaseModel):
         return x.grad
 
     def loss_fn(self, x: torch.Tensor,
-                # y: str, 
+                # y: str,
                 y: torch.Tensor,
                 attention_mask: torch.Tensor,
                 margin=True,
+                margin_weight: float = 0.1,
+                margin_cap: float = 0.1,
                 visualise=True):
         """
         Compute loss function.
@@ -203,10 +205,17 @@ class Pix2StructModel(BaseModel):
             
             # mask: only count tokens where top1 isn't the target
             top_mask = top1_indices != target_answer_ids
-            # token_losses = (top1_logits[top_mask] - target_logits[top_mask])
-            token_losses = (top1_logits - target_logits) * top_mask.float()
-            # total_loss = token_losses.sum()
-            # avg_loss = total_loss / len(target_answer_ids)
+
+            wrong_token_losses = (top1_logits - target_logits) * top_mask.float()
+            wrong_avg_loss = wrong_token_losses.mean()  # always >= 0; == 0 iff all tokens correct
+
+            token_losses = wrong_token_losses
+            if margin_weight > 0:
+                correct_mask = ~top_mask
+                runner_up_logits = token_logits.topk(2, dim=-1).values[:, 1]
+                retention = (-margin_weight * (target_logits - runner_up_logits)).clamp(min=-margin_cap)
+                token_losses = token_losses + retention * correct_mask.float()
+
             avg_loss = token_losses.mean()
             
             if visualise:
@@ -219,7 +228,7 @@ class Pix2StructModel(BaseModel):
 
             ### original loss in model forward pass (after the decoder):
             # loss = nn.CrossEntropyLoss(ignore_index=100, reduction='mean')(logits.contiguous().view(-1, logits.size(-1)), y.contiguous().view(-1))
-            return predictions, avg_loss
+            return predictions, avg_loss, wrong_avg_loss
         else:
             predictions = self._model(
                 labels=y,
